@@ -78,6 +78,10 @@ extension HTTPConnection {
         configuration.initialMaxStreamsBidi = 100
         configuration.initialMaxStreamsUni = 8
         configuration.peerCertificateVerification = peerVerification
+        // Post-quantum key exchange. QUIC here offers one group and cannot retry with
+        // another; a server without ML-KEM fails the QUIC handshake and the request
+        // goes over HTTP/2 instead.
+        configuration.keyExchangeGroup = .x25519MLKEM768
         let quicHandler = QUICHandler(
             channel: channel,
             quicConfiguration: configuration,
