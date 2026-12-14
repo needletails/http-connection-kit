@@ -67,6 +67,8 @@ final class FixtureGates: @unchecked Sendable {
     let dripRelease = HoldGate()
     let multipart = HoldGate()
     let multipartRelease = HoldGate()
+    /// Requests whose body ended normally. Only the HTTP/3 server counts them.
+    let completed = AcceptCounter()
 }
 
 /// What the fixture should write after it has the whole request.
@@ -91,6 +93,39 @@ enum FixtureCompressed {
     static let gzipBomb = Data(
         hex: "1f8b08000000000002ffedc1010d000000c2a0f74f6d0f07140000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004f0625b3b71650c30000"
     )
+
+    /// `count` zero bytes as zlib deflate, about 158 times smaller than it inflates to.
+    ///
+    /// One fixed-Huffman block: a literal zero, then repeats of 258 bytes at distance 1.
+    static func deflatedZeros(count: Int) -> Data {
+        precondition(count % 258 == 1)
+        var bytes: [UInt8] = [0x78, 0x9c]
+        var pending: UInt8 = 0
+        var used = 0
+        func write(_ bits: UInt16, _ length: Int) {
+            for index in stride(from: length - 1, through: 0, by: -1) {
+                pending |= UInt8((bits >> index) & 1) << used
+                used += 1
+                if used == 8 {
+                    bytes.append(pending)
+                    pending = 0
+                    used = 0
+                }
+            }
+        }
+        write(0b110, 3)  // final block, fixed Huffman codes
+        write(0b0011_0000, 8)  // literal 0
+        for _ in 0..<(count / 258) {
+            write(0b1_1000_1010_0000, 13)  // length 258, distance 1
+        }
+        write(0, 7)  // end of block
+        if used > 0 {
+            bytes.append(pending)
+        }
+        let adler = UInt32(count % 65_521) << 16 | 1
+        bytes.append(contentsOf: withUnsafeBytes(of: adler.bigEndian, Array.init))
+        return Data(bytes)
+    }
 }
 
 private extension Data {
@@ -162,6 +197,13 @@ func fixturePlan(
     } else if path == "/deflate" {
         responseHeaders.append(("content-encoding", "deflate"))
         payload = ByteBuffer(bytes: FixtureCompressed.deflateHello)
+    } else if path == "/deflate-zeros" {
+        responseHeaders.append(("content-encoding", "deflate"))
+        let count = Int(fixtureQuery(uri, name: "bytes") ?? "") ?? 1
+        payload = ByteBuffer(bytes: FixtureCompressed.deflatedZeros(count: count))
+    } else if path == "/deflate-truncated" {
+        responseHeaders.append(("content-encoding", "deflate"))
+        payload = ByteBuffer(bytes: FixtureCompressed.deflateHello.dropLast(8))
     } else if path == "/br" {
         responseHeaders.append(("content-encoding", "br"))
         payload = ByteBuffer(string: "brotli-raw")
@@ -483,6 +525,10 @@ final class FixtureHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                     ),
                     context: context
                 )
+            }
+            if path == "/expect-close" {
+                context.close(promise: nil)
+                return
             }
             if path == "/expect-accept" {
                 expectAccept = true

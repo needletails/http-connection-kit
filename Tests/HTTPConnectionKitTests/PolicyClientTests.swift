@@ -156,6 +156,15 @@ struct PolicyClientTests {
         }
     }
 
+    @Test(arguments: TestHTTP.allCases)
+    func aTruncatedCompressedBodyFails(_ version: TestHTTP) async throws {
+        try await withLocalClient(version) { client, url, _, _ in
+            await #expect(throws: (any Error).self) {
+                try await client.request(method: .get, url: url("/deflate-truncated"))
+            }
+        }
+    }
+
     @Test func digestStaleAllowsOneMoreRetry() async throws {
         var configuration = HTTPConnection.Configuration()
         configuration.authentication = ChallengeAuthenticationProvider(mode: .digest)
@@ -250,6 +259,60 @@ struct PolicyClientTests {
             let echo = FixtureEcho(try #require(response.body))
             #expect(echo.fields["header.authorization"] == nil)
         }
+    }
+
+    /// A provider may use any header, so removing `Authorization` alone is not enough.
+    @Test(arguments: [false, true])
+    func aCustomCredentialHeaderFollowsARedirectOnlyWhenAllowed(_ allowed: Bool) async throws {
+        var configuration = HTTPConnection.Configuration()
+        configuration.authentication = KeyHeaderProvider(allowsRedirect: allowed)
+        let other = try await HTTP1FixtureServer.bind()
+        try await withHTTP1Client(configuration: configuration) { client, server in
+            let direct = FixtureEcho(try #require(try await client.request(method: .get, url: server.url("/echo")).body))
+            #expect(direct.fields["header.x-api-key"] == "key")
+
+            let sameOrigin = try await client.request(method: .get, url: server.url("/redirect/302"))
+            #expect(FixtureEcho(try #require(sameOrigin.body)).fields["header.x-api-key"] == "key")
+
+            let target = other.url("/echo").absoluteString
+            let moved = try await client.request(
+                method: .get,
+                url: server.url("/redirect/302?to=\(target)"),
+                headers: headerFields(("x-caller", "kept"))
+            )
+            let echo = FixtureEcho(try #require(moved.body))
+            #expect(echo.fields["header.x-api-key"] == (allowed ? "key" : nil))
+            #expect(echo.fields["header.x-caller"] == "kept")
+        }
+        await other.stop()
+    }
+
+    /// The other host must not obtain the token by answering 401.
+    @Test func aRedirectTargetCannotAskForTheCredential() async throws {
+        let probe = AuthenticationProbe(credential: TestCredential(token: "fresh"))
+        var configuration = HTTPConnection.Configuration()
+        configuration.authentication = TestAuthenticationProvider(probe: probe)
+        let other = try await HTTP1FixtureServer.bind()
+        try await withHTTP1Client(configuration: configuration) { client, server in
+            let target = other.url("/auth/refresh").absoluteString
+            let response = try await client.request(method: .get, url: server.url("/redirect/302?to=\(target)"))
+            #expect(response.head.status.code == 401)
+            #expect(response.body == Data("expired".utf8))
+            #expect(probe.refreshCount == 0)
+        }
+        await other.stop()
+    }
+
+    @Test func aRedirectTargetCannotChallengeForTheCredential() async throws {
+        var configuration = HTTPConnection.Configuration()
+        configuration.authentication = ChallengeAuthenticationProvider(mode: .basic)
+        let other = try await HTTP1FixtureServer.bind()
+        try await withHTTP1Client(configuration: configuration) { client, server in
+            let target = other.url("/auth/basic").absoluteString
+            let response = try await client.request(method: .get, url: server.url("/redirect/302?to=\(target)"))
+            #expect(response.head.status.code == 401)
+        }
+        await other.stop()
     }
 
     @Test func invalidBearerTokenCannotInjectAHeader() async throws {
@@ -684,6 +747,54 @@ struct HTTP3DecompressionTests {
         }
     }
 
+    @Test func aTruncatedCompressedBodyFails() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        try await withHTTP3Client { client, server in
+            await #expect(throws: (any Error).self) {
+                try await client.request(method: .get, url: server.url("/deflate-truncated"))
+            }
+            await #expect(throws: (any Error).self) {
+                try await client.requestStream(method: .get, url: server.url("/deflate-truncated")).body.collect()
+            }
+        }
+    }
+
+    @Test func aLargeCompressedBodyInflatesCompletely() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        var configuration = uncheckedTLSConfiguration()
+        configuration.decompression = .enabled(ratioLimit: 200)
+        let count = 258 * 8_000 + 1
+        try await withHTTP3Client(configuration: configuration) { client, server in
+            let url = server.url("/deflate-zeros?bytes=\(count)")
+            let collected = try await client.request(method: .get, url: url)
+            #expect(collected.body == Data(count: count))
+            let streamed = try await client.requestStream(method: .get, url: url)
+            #expect(try await streamed.body.collect() == Data(count: count))
+        }
+    }
+
+    @Test func compressedBodiesAreHeldToBothLimits() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        let path = "/deflate-zeros?bytes=\(258 * 8_000 + 1)"
+        var configuration = uncheckedTLSConfiguration()
+        configuration.decompression = .enabled(ratioLimit: 25)
+        try await withHTTP3Client(configuration: configuration) { client, server in
+            await #expect(throws: HTTPConnectionError.decompressionLimit) {
+                try await client.request(method: .get, url: server.url(path))
+            }
+            await #expect(throws: HTTPConnectionError.decompressionLimit) {
+                try await client.requestStream(method: .get, url: server.url(path)).body.collect()
+            }
+        }
+        configuration.decompression = .enabled(ratioLimit: 200)
+        configuration.maximumBufferedBodySize = 64 * 1024
+        try await withHTTP3Client(configuration: configuration) { client, server in
+            await #expect(throws: HTTPConnectionError.responseTooLarge) {
+                try await client.request(method: .get, url: server.url(path))
+            }
+        }
+    }
+
     @Test func concurrentGzipStreamsInflate() async throws {
         guard #available(anyAppleOS 27, *) else { return }
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -708,6 +819,29 @@ struct HTTP3DecompressionTests {
 }
 
 private struct ChallengeCredential: HTTPAuthenticationCredential {}
+
+private struct KeyHeaderProvider: HTTPAuthenticationProvider {
+    let allowsRedirect: Bool
+
+    func credential() async throws -> ChallengeCredential? {
+        ChallengeCredential()
+    }
+
+    func apply(_ credential: ChallengeCredential, to request: inout HTTPAuthenticationRequest) {
+        request.headers[HTTPField.Name("x-api-key")!] = "key"
+    }
+
+    func refresh(
+        _ credential: ChallengeCredential,
+        after response: HTTPAuthenticationResponse?
+    ) async throws -> ChallengeCredential {
+        credential
+    }
+
+    func allowsRedirect(to url: URL) -> Bool {
+        allowsRedirect
+    }
+}
 
 private struct ChallengeAuthenticationProvider: HTTPAuthenticationProvider {
     enum Mode: Sendable {

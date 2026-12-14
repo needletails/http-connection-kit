@@ -183,6 +183,7 @@ enum HTTP3FixtureResponder {
             guard sawHead else {
                 return
             }
+            gates.completed.increment()
 
             let plan = fixturePlan(
                 method: method,

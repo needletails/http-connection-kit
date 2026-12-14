@@ -111,6 +111,68 @@ struct HTTP3ClientTests {
         }
     }
 
+    @Test func droppingAStreamedResponseClosesItsStream() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        try await withHTTP3Client { client, server in
+            _ = try await client.requestStream(method: .get, url: server.url("/drip"))
+            #expect(await openStreams(on: client, become: 0))
+            let next = try await client.request(method: .get, url: server.url("/echo"))
+            #expect(next.head.status.code == 200)
+            #expect(server.accepts.count == 1)
+        }
+    }
+
+    /// Cancelling in the middle of a DATA frame is not a malformed response. Only that stream ends.
+    @Test func stoppingADownloadLeavesOtherStreamsRunning() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        var configuration = uncheckedTLSConfiguration()
+        configuration.decompression = .disabled
+        try await withHTTP3Client(configuration: configuration) { client, server in
+            let other = try await client.requestStream(method: .get, url: server.url("/drip"))
+            do {
+                let download = try await client.requestStream(
+                    method: .get,
+                    url: server.url("/deflate-zeros?bytes=\(258 * 400_000 + 1)")
+                )
+                var iterator = download.body.makeAsyncIterator()
+                #expect(try await iterator.next() != nil)
+            }
+            #expect(await openStreams(on: client, become: 1))
+
+            await server.gates.dripRelease.signal()
+            #expect(try await other.body.collect() == Data("HELLOWORLD".utf8))
+            let next = try await client.request(method: .get, url: server.url("/echo"))
+            #expect(next.head.status.code == 200)
+            #expect(server.accepts.count == 1)
+        }
+    }
+
+    /// The server must not take the part that was sent for the whole upload.
+    @Test func anUploadThatFailsIsNotCompleted() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
+        struct ReadFailure: Error {}
+        try await withHTTP3Client { client, server in
+            let sent = PullFlag()
+            let gates = server.gates
+            let body = HTTPBody.oneShot {
+                if sent.value {
+                    await gates.upload.wait()
+                    throw ReadFailure()
+                }
+                sent.mark()
+                return Data("part".utf8)
+            }
+            await #expect(throws: (any Error).self) {
+                try await client.request(method: .post, url: server.url("/upload-gate"), headers: [:], body: body)
+            }
+            let next = try await client.request(method: .get, url: server.url("/echo"))
+            #expect(next.head.status.code == 200)
+            #expect(server.accepts.count == 1)
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(gates.completed.count == 1)
+        }
+    }
+
     @Test func cancellingAStreamLeavesTheConnectionUsable() async throws {
         guard #available(anyAppleOS 27, *) else { return }
         let server = try await HTTP3FixtureServer.bind()

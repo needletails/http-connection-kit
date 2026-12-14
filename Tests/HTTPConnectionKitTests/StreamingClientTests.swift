@@ -146,6 +146,29 @@ struct StreamingClientTests {
         }
     }
 
+    /// A connection that closes during the wait is not the wait running out.
+    @Test(arguments: TestHTTP.allCases)
+    func aConnectionClosedDuringExpectContinueDoesNotPullTheBody(_ version: TestHTTP) async throws {
+        var configuration = HTTPConnection.Configuration()
+        configuration.timeouts.expectContinue = .seconds(30)
+        try await withLocalClient(version, configuration: configuration) { client, url, _, _ in
+            let pulled = PullFlag()
+            let body = HTTPBody.oneShot {
+                pulled.mark()
+                return Data("secret".utf8)
+            }
+            await #expect(throws: (any Error).self) {
+                try await client.request(
+                    method: .post,
+                    url: url("/expect-close"),
+                    headers: headerFields(("expect", "100-continue")),
+                    body: body
+                )
+            }
+            #expect(!pulled.value)
+        }
+    }
+
     @Test(arguments: TestHTTP.allCases)
     func endingAStreamEarlyLetsTheNextRequestSucceed(_ version: TestHTTP) async throws {
         try await withLocalClient(version) { client, url, gates, _ in
@@ -344,6 +367,31 @@ struct StreamingClientTests {
         }
     }
 
+    /// 416 is what a server answers when the file is already complete.
+    @Test(arguments: [404, 416, 500])
+    func aFailedResumeLeavesTheFileAlone(_ status: Int) async throws {
+        try await withHTTP1Client { client, server in
+            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let validatorURL = URL(fileURLWithPath: fileURL.path + ".http-range")
+            defer {
+                try? FileManager.default.removeItem(at: fileURL)
+                try? FileManager.default.removeItem(at: validatorURL)
+            }
+            try Data("0123".utf8).write(to: fileURL)
+            try "etag:\"r1\"".write(to: validatorURL, atomically: true, encoding: .utf8)
+
+            let response = try await client.resumeDownload(from: server.url("/status/\(status)"), to: fileURL)
+            #expect(response.head.status.code == status)
+            #expect(try Data(contentsOf: fileURL) == Data("0123".utf8))
+            #expect(try String(contentsOf: validatorURL, encoding: .utf8) == "etag:\"r1\"")
+
+            // The same file still resumes once the server answers normally.
+            let resumed = try await client.resumeDownload(from: server.url("/range"), to: fileURL)
+            #expect(resumed.head.status.code == 206)
+            #expect(try Data(contentsOf: fileURL) == Data("0123456789".utf8))
+        }
+    }
+
     @Test(arguments: TestHTTP.allCases)
     func progressReportsTheFirstDripChunk(_ version: TestHTTP) async throws {
         let log = ProgressLog()
@@ -423,7 +471,7 @@ private func collectParts(_ data: Data, boundary: String) async throws -> [Colle
     return parts
 }
 
-private final class PullFlag: @unchecked Sendable {
+final class PullFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var pulled = false
 

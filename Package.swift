@@ -28,11 +28,11 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio-extras.git", from: "1.35.4"),
         .package(url: "https://github.com/apple/swift-nio-transport-services.git", from: "1.28.0"),
         .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.9.0")),
+        .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.2")),
         .package(url: "https://github.com/apple/swift-nio-http2.git", from: "1.46.1"),
         .package(url: "https://github.com/apple/swift-nio-http3.git", .upToNextMinor(from: "0.6.0")),
         .package(url: "https://github.com/apple/swift-crypto.git", from: "5.2.0"),
-        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.22.0"),
-        .package(url: "https://github.com/mihai8804858/swift-gzip.git", from: "1.3.0")
+        .package(url: "https://github.com/apple/swift-certificates.git", from: "1.22.0")
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
@@ -47,7 +47,7 @@ let package = Package(
         .target(
             name: "HTTPConnection",
             dependencies: [
-                .product(name: "SwiftGzip", package: "swift-gzip"),
+                .target(name: "CHTTPConnectionZlib", condition: .when(platforms: [.linux])),
                 .product(name: "NIO", package: "swift-nio"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
@@ -61,13 +61,19 @@ let package = Package(
                 .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
                 .product(name: "NIOHTTP3", package: "swift-nio-http3"),
                 .product(name: "NIOQUIC", package: "swift-nio-quic"),
+                .product(name: "NIOQUICHelpers", package: "swift-nio-quic-helpers"),
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "X509", package: "swift-certificates"),
             ],
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency"),
+            ],
+            linkerSettings: [
+                .linkedLibrary("z", .when(platforms: [.iOS, .macOS, .macCatalyst, .tvOS, .watchOS, .visionOS])),
             ]
         ),
+        // Apple and Android SDKs have a zlib module. Linux has only the header.
+        .systemLibrary(name: "CHTTPConnectionZlib"),
         .testTarget(
             name: "HTTPConnectionKitTests",
             dependencies: [

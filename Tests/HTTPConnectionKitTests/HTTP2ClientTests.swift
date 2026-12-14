@@ -9,6 +9,7 @@ import Foundation
 import HTTPConnectionKit
 import HTTPTypes
 import Testing
+@testable import HTTPConnection
 
 @Suite("HTTP/2 against a local TLS server")
 struct HTTP2ClientTests {
@@ -199,6 +200,28 @@ struct HTTP2ClientTests {
         }
     }
 
+    @Test func droppingAStreamedResponseClosesItsStream() async throws {
+        try await withTLSClient(mode: .http2, preferred: .http2) { client, server in
+            _ = try await client.requestStream(method: .get, url: server.url("/drip"))
+            #expect(await openStreams(on: client, become: 0))
+
+            // Only the stream closes; the connection serves the next request.
+            let next = try await client.request(method: .get, url: server.url("/echo"))
+            #expect(next.head.status.code == 200)
+            #expect(server.accepts.count == 1)
+        }
+    }
+
+    @Test func aStreamedBodyThatIsStillHeldStaysOpen() async throws {
+        try await withTLSClient(mode: .http2, preferred: .http2) { client, server in
+            let body = try await client.requestStream(method: .get, url: server.url("/drip")).body
+            #expect(await !openStreams(on: client, become: 0, within: .milliseconds(500)))
+            await server.gates.dripRelease.signal()
+            #expect(try await body.collect() == Data("HELLOWORLD".utf8))
+            #expect(await openStreams(on: client, become: 0))
+        }
+    }
+
     @Test func concurrentFirstRequestsShareOneConnection() async throws {
         try await withTLSClient(mode: .http2, preferred: .http2) { client, server in
             let url = server.url("/echo")
@@ -282,4 +305,16 @@ struct HTTP2ClientTests {
             #expect(server.accepts.count == 2)
         }
     }
+}
+
+/// Whether the client's pooled connections reach `count` open request streams in time.
+func openStreams(on client: HTTPConnection, become count: Int, within limit: Duration = .seconds(5)) async -> Bool {
+    let deadline = ContinuousClock.now + limit
+    while ContinuousClock.now < deadline {
+        if await client.connections.values.reduce(0, { $0 + $1.activeStreams }) == count {
+            return true
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return false
 }

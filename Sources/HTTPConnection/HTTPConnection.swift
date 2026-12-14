@@ -369,10 +369,14 @@ public actor HTTPConnection: Request {
         guard
             let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
             let scheme = parts.scheme?.lowercased(),
-            let host = parts.host,
+            var host = parts.host,
             !host.isEmpty
         else {
             throw HTTPConnectionError.invalidRequest
+        }
+        // `URLComponents` keeps the brackets of an IPv6 address. Only the authority has them.
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
         }
 
         let enableTLS: Bool

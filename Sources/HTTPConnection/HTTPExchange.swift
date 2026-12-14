@@ -72,6 +72,9 @@ actor InboundMailbox<Part: Sendable> {
         producer = nil
     }
 
+    /// Whether the response ended. `next(timeoutNanoseconds:)` also returns nil when its time is up.
+    var isFinished: Bool { finished }
+
     func next(timeoutNanoseconds: UInt64? = nil) async throws -> Part? {
         if let failure {
             throw failure
@@ -168,11 +171,18 @@ extension HTTPConnection {
 
     static func writeHTTP3Request(
         _ context: ExchangeContext,
+        on channel: Channel,
         outbound: NIOAsyncChannelOutboundWriter<HTTPRequestPart>
     ) async throws {
-        try await outbound.write(.head(http3Request(context)))
-        try await writeHTTP3Body(context.body, outbound: outbound, progress: context.onProgress)
-        try await outbound.write(.end(nil))
+        do {
+            try await outbound.write(.head(http3Request(context)))
+            try await writeHTTP3Body(context.body, outbound: outbound, progress: context.onProgress)
+            try await outbound.write(.end(nil))
+        } catch {
+            // `executeThenClose` would finish the output first, which tells the server the body is complete.
+            channel.close(promise: nil)
+            throw error
+        }
     }
 
     /// Writes a bodyless HTTP/3 request and its FIN in one turn on the stream's event loop.
