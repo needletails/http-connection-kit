@@ -50,7 +50,8 @@ final class ProgressCounter: @unchecked Sendable {
 
 /// Owns the pump task behind a streaming body.
 final class StreamLifetime: @unchecked Sendable {
-    private let task: Task<Void, Never>
+    /// The pump. Waiting for it does not keep the stream open.
+    let task: Task<Void, Never>
 
     init(task: Task<Void, Never>) {
         self.task = task
@@ -58,11 +59,6 @@ final class StreamLifetime: @unchecked Sendable {
 
     func cancel() {
         task.cancel()
-    }
-
-    /// Resolves when the pump has finished, whether the stream completed, failed, or was cancelled.
-    func finished() async {
-        await task.value
     }
 
     deinit {

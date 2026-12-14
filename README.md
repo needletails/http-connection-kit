@@ -124,7 +124,7 @@ The client sends `Accept-Encoding: deflate, gzip` unless the request already has
 
 If the request sets `Expect: 100-continue`, the client writes the head and waits up to one second before pulling the upload. A final status skips the body.
 
-`resumeDownload(from:to:)` sends `Range` at the current file size and `If-Range` with the stored validator. A matching `206` is appended. `200`, or a range that starts elsewhere, replaces the local file.
+`resumeDownload(from:to:)` sends `Range` at the current file size and `If-Range` with the stored validator. A matching `206` is appended. `200`, or a range that starts elsewhere, replaces the local file. Any other status leaves the file as it was and returns the response; `416` usually means the file is already complete.
 
 ## Progress, authentication, and cookies
 
@@ -173,7 +173,7 @@ From the package directory:
 swift test
 ```
 
-The suite starts local HTTP/1, HTTP/2, and HTTP/3 servers, and it also requests `https://example.com` and `https://cloudflare.com/cdn-cgi/trace`. Those public tests need outbound TCP port 443. The local HTTP/3 tests run on Apple OS 26 and later.
+The suite starts local HTTP/1, HTTP/2, and HTTP/3 servers, and it also requests `https://example.com` and `https://cloudflare.com/cdn-cgi/trace`. Those public tests need outbound TCP port 443. The HTTP/3 tests run on Linux and on Apple OS 27 or later.
 
 ## Continuous integration
 

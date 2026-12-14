@@ -58,6 +58,22 @@ struct AddressFilterTests {
         }
     }
 
+    @Test func refusedIPv6LiteralNeverConnects() async throws {
+        guard Self.localhostHasIPv6() else { return }
+        let server = try await HTTP1FixtureServer.bind(address: "::1")
+        var configuration = HTTPConnection.Configuration()
+        configuration.addressFilter = .publicInternetOnly
+        try await withClient(preferred: .http1_1, configuration: configuration) { client in
+            for host in ["[::1]", "[::ffff:127.0.0.1]"] {
+                await #expect(throws: HTTPConnectionError.addressNotAllowed) {
+                    _ = try await client.request(method: .get, url: URL(string: "http://\(host):\(server.port)/echo")!)
+                }
+            }
+        }
+        #expect(server.accepts.count == 0)
+        await server.stop()
+    }
+
     @Test func refusedHostnameNeverConnects() async throws {
         var configuration = HTTPConnection.Configuration()
         configuration.addressFilter = .publicInternetOnly

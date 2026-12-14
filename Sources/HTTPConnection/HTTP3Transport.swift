@@ -133,6 +133,10 @@ extension HTTPConnection {
                 )
                 request = handler.createRequestStream { parameters in
                     parameters.channel.eventLoop.makeCompletedFuture {
+                        try parameters.channel.pipeline.syncOperations.addHandler(
+                            HTTP3StreamCancelHandler(),
+                            position: .first
+                        )
                         let stream = try NIOAsyncChannel<HTTPResponsePart, HTTPRequestPart>(
                             wrappingChannelSynchronously: parameters.channel,
                             configuration: .init(isOutboundHalfClosureEnabled: true)

@@ -64,6 +64,7 @@ struct PublicServerTests {
     /// first request uses whichever transport is ready first and the pool upgrades to HTTP/3
     /// afterwards, which `cloudflareTraceUsesHTTP3WhenQUICConnects` covers.
     @Test func cloudflareQUICPageArrivesOverHTTP3() async throws {
+        guard #available(anyAppleOS 27, *) else { return }
         try await requireTCP(host: "cloudflare-quic.com")
         var configuration = HTTPConnection.Configuration()
         configuration.protocols = .require(.http3)

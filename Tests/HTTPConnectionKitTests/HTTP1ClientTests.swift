@@ -232,6 +232,36 @@ struct HTTP1ClientTests {
     }
 }
 
+@Suite("IPv6 address URLs")
+struct IPv6LiteralTests {
+    @Test func cleartextRequestReachesTheServer() async throws {
+        guard AddressFilterTests.localhostHasIPv6() else { return }
+        let server = try await HTTP1FixtureServer.bind(address: "::1")
+        try await withClient(preferred: .http1_1) { client in
+            let response = try await client.request(method: .get, url: URL(string: "http://[::1]:\(server.port)/echo")!)
+            let echo = FixtureEcho(try #require(response.body))
+            #expect(echo.fields["header.host"] == "[::1]:\(server.port)")
+        }
+        await server.stop()
+    }
+
+    @Test func tlsRequestReachesTheServer() async throws {
+        guard AddressFilterTests.localhostHasIPv6() else { return }
+        let server = try await TLSFixtureServer.bind(.http2, address: "::1")
+        try await withClient(preferred: .http2, configuration: uncheckedTLSConfiguration()) { client in
+            for _ in 0..<2 {
+                let response = try await client.request(
+                    method: .get,
+                    url: URL(string: "https://[::1]:\(server.port)/echo")!
+                )
+                #expect(response.head.status.code == 200)
+            }
+        }
+        #expect(server.accepts.count == 1)
+        await server.stop()
+    }
+}
+
 enum TestHTTP: String, CaseIterable {
     case http1
     case http2

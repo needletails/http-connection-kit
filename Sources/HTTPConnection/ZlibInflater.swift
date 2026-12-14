@@ -4,68 +4,91 @@
 //
 
 import Foundation
-import SwiftGzip
+#if os(Linux)
+import CHTTPConnectionZlib
+#else
+import zlib
+#endif
 
-/// Inflates gzip or zlib deflate, enforcing a decompressed-to-compressed size ratio.
+/// Inflates gzip or zlib deflate one chunk at a time.
 ///
-/// `SwiftGzip` uses the system zlib on Linux and the SDK zlib on Apple platforms.
+/// The limits are checked after every output block. A small body that inflates to gigabytes fails
+/// at the limit instead of after all of it is in memory.
 final class ZlibInflater: @unchecked Sendable {
     enum Format: Sendable {
         case gzip
         case deflate
     }
 
-    private var compressed = Data()
-    private var emitted: Int64 = 0
-    private var decompressedCount: Int64 = 0
-    private let decompressor: GzipDecompressor
-    private let ratioLimit: Int
+    private static let blockSize = 64 * 1024
 
-    init(format: Format, ratioLimit: Int) {
-        let windowBits: Int32
-        switch format {
-        case .gzip:
-            windowBits = GzipConstants.maxWindowBits + 16
-        case .deflate:
-            windowBits = GzipConstants.maxWindowBits
-        }
-        decompressor = GzipDecompressor(wBits: windowBits)
+    /// zlib keeps the address of its stream, so the stream cannot be a stored property.
+    private let stream: UnsafeMutablePointer<z_stream>
+    private let ratioLimit: Int
+    private let maximumSize: Int
+    private var compressedCount = 0
+    private(set) var inflatedCount = 0
+    private var reachedEnd = false
+
+    init(format: Format, ratioLimit: Int, maximumSize: Int = .max) throws {
+        stream = .allocate(capacity: 1)
+        stream.initialize(to: z_stream())
         self.ratioLimit = max(ratioLimit, 1)
+        self.maximumSize = maximumSize
+        let windowBits = format == .gzip ? MAX_WBITS + 16 : MAX_WBITS
+        guard inflateInit2_(stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            throw HTTPConnectionError.invalidRequest
+        }
+    }
+
+    deinit {
+        inflateEnd(stream)
+        stream.deinitialize(count: 1)
+        stream.deallocate()
     }
 
     func push(_ data: Data) throws -> Data {
-        guard !data.isEmpty else { return Data() }
-        compressed.append(data)
-        return try decode(allowIncomplete: true)
-    }
-
-    func finish() throws -> Data {
-        try decode(allowIncomplete: false)
-    }
-
-    private func decode(allowIncomplete: Bool) throws -> Data {
-        guard !compressed.isEmpty else { return Data() }
-        let inflated: Data
-        do {
-            inflated = try decompressor.unzip(data: compressed)
-        } catch {
-            if allowIncomplete {
-                return Data()
+        guard !data.isEmpty, !reachedEnd else { return Data() }
+        compressedCount += data.count
+        var output = Data()
+        var block = [UInt8](repeating: 0, count: Self.blockSize)
+        try data.withUnsafeBytes { input in
+            stream.pointee.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
+            stream.pointee.avail_in = UInt32(clamping: input.count)
+            defer {
+                stream.pointee.next_in = nil
+                stream.pointee.avail_in = 0
             }
-            throw HTTPConnectionError.invalidRequest
+            var written = 0
+            repeat {
+                let status = block.withUnsafeMutableBufferPointer { space in
+                    stream.pointee.next_out = space.baseAddress
+                    stream.pointee.avail_out = UInt32(space.count)
+                    return inflate(stream, Z_NO_FLUSH)
+                }
+                // Z_BUF_ERROR means there was nothing left to do in this chunk.
+                guard status == Z_OK || status == Z_STREAM_END || status == Z_BUF_ERROR else {
+                    throw HTTPConnectionError.invalidRequest
+                }
+                written = block.count - Int(stream.pointee.avail_out)
+                inflatedCount += written
+                guard inflatedCount <= compressedCount * ratioLimit else {
+                    throw HTTPConnectionError.decompressionLimit
+                }
+                guard inflatedCount <= maximumSize else {
+                    throw HTTPConnectionError.responseTooLarge
+                }
+                output.append(contentsOf: block[..<written])
+                reachedEnd = status == Z_STREAM_END
+            } while !reachedEnd && written == block.count
         }
-        decompressedCount = Int64(inflated.count)
-        try checkRatio()
-        let start = Int(emitted)
-        guard inflated.count > start else { return Data() }
-        emitted = Int64(inflated.count)
-        return inflated.subdata(in: start..<inflated.count)
+        return output
     }
 
-    private func checkRatio() throws {
-        guard !compressed.isEmpty else { return }
-        if decompressedCount > Int64(compressed.count) * Int64(ratioLimit) {
-            throw HTTPConnectionError.decompressionLimit
+    /// Fails when the body stopped before its compressed data did.
+    func finish() throws {
+        guard reachedEnd || compressedCount == 0 else {
+            throw HTTPConnectionError.invalidRequest
         }
     }
 }

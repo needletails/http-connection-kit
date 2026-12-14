@@ -109,23 +109,21 @@ extension HTTPConnection {
                 method: method,
                 previousSite: previousSite
             )
-            if let authenticationSession {
-                let sameOrigin = AuthenticationOrigin(url) == authenticationOrigin
-                let allowed = sameOrigin
-                    ? await authenticationSession.applies(to: url)
-                    : await authenticationSession.allowsRedirect(to: url)
-                if allowed {
-                var request = HTTPAuthenticationRequest(method: method, url: url, headers: headers)
+            // Nil once a redirect has left the origin, unless the provider allows the new one. The
+            // provider then neither signs this request nor answers its 401.
+            let session = await authenticationSession(for: url, startingAt: authenticationOrigin)
+            // Kept apart from `headers`, which the next redirect carries on.
+            var sentHeaders = headers
+            if let session {
+                let request = HTTPAuthenticationRequest(method: method, url: url, headers: headers)
                 do {
-                    request = try await authenticationSession.prepare(request)
+                    sentHeaders = try await session.prepare(request).headers
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let error as HTTPConnectionError {
                     throw error
                 } catch {
                     throw HTTPConnectionError.authenticationFailed(error)
-                }
-                headers = request.headers
                 }
             }
             previousSite = CookieJar.registrableDomain(
@@ -136,7 +134,7 @@ extension HTTPConnection {
             let result = try await performSingleExchange(
                 method: method,
                 components: components,
-                headers: headers,
+                headers: sentHeaders,
                 body: body,
                 collect: collect,
                 onProgress: onProgress,
@@ -147,17 +145,19 @@ extension HTTPConnection {
             case .collected(let response):
                 let response = Response(head: stripInflatedEncoding(response.head), body: response.body)
                 await configuration.cookieJar.store(response: response.head.headerFields, from: url)
-                if try await applyProviderAuthenticationIfNeeded(
+                if try await renewCredentialIfNeeded(
+                    session: session,
                     response: response,
                     method: method,
                     url: url,
-                    headers: &headers,
+                    headers: sentHeaders,
                     body: body,
                     alreadyRetried: &authenticationRetried
                 ) {
                     continue
                 }
                 if try await applyChallengeAuthenticationIfNeeded(
+                    session: session,
                     response: response,
                     method: &method,
                     url: url,
@@ -184,20 +184,22 @@ extension HTTPConnection {
                 streamed.head = stripInflatedEncoding(streamed.head)
                 await configuration.cookieJar.store(response: streamed.head.headerFields, from: url)
                 let status = streamed.head.status.code
-                let hasAuthenticationHandler = status == 401 && authenticationSession != nil
+                let hasAuthenticationHandler = status == 401 && session != nil
                 if hasAuthenticationHandler || shouldFollow(status: status) {
                     let collected = try await collectStream(streamed)
-                    if try await applyProviderAuthenticationIfNeeded(
+                    if try await renewCredentialIfNeeded(
+                        session: session,
                         response: collected,
                         method: method,
                         url: url,
-                        headers: &headers,
+                        headers: sentHeaders,
                         body: body,
                         alreadyRetried: &authenticationRetried
                     ) {
                         continue
                     }
                     if try await applyChallengeAuthenticationIfNeeded(
+                        session: session,
                         response: collected,
                         method: &method,
                         url: url,
@@ -272,21 +274,37 @@ extension HTTPConnection {
         return headers
     }
 
-    private func applyProviderAuthenticationIfNeeded(
+    /// The authentication session allowed to act on this URL.
+    private func authenticationSession(
+        for url: URL,
+        startingAt origin: AuthenticationOrigin
+    ) async -> (any HTTPAuthenticationSession)? {
+        guard let authenticationSession else {
+            return nil
+        }
+        let allowed = AuthenticationOrigin(url) == origin
+            ? await authenticationSession.applies(to: url)
+            : await authenticationSession.allowsRedirect(to: url)
+        return allowed ? authenticationSession : nil
+    }
+
+    /// Returns whether to send the request again. The next attempt applies the renewed credential.
+    private func renewCredentialIfNeeded(
+        session: (any HTTPAuthenticationSession)?,
         response: Response,
         method: HTTPRequest.Method,
         url: URL,
-        headers: inout HTTPFields,
+        headers: HTTPFields,
         body: HTTPBody?,
         alreadyRetried: inout Bool
     ) async throws -> Bool {
-        guard !alreadyRetried, response.head.status.code == 401, let authenticationSession else {
+        guard !alreadyRetried, response.head.status.code == 401, let session else {
             return false
         }
         let request = HTTPAuthenticationRequest(method: method, url: url, headers: headers)
         let retry: HTTPAuthenticationRequest?
         do {
-            retry = try await authenticationSession.retry(request, after: HTTPAuthenticationResponse(response))
+            retry = try await session.retry(request, after: HTTPAuthenticationResponse(response))
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPConnectionError {
@@ -294,18 +312,18 @@ extension HTTPConnection {
         } catch {
             throw HTTPConnectionError.authenticationFailed(error)
         }
-        guard let retry else {
+        guard retry != nil else {
             return false
         }
         if body.map(\.isReplayable) == false {
             throw HTTPConnectionError.unreplayableBody
         }
-        headers = retry.headers
         alreadyRetried = true
         return true
     }
 
     private func applyChallengeAuthenticationIfNeeded(
+        session: (any HTTPAuthenticationSession)?,
         response: Response,
         method: inout HTTPRequest.Method,
         url: URL,
@@ -318,7 +336,7 @@ extension HTTPConnection {
         guard status == 401 else {
             return false
         }
-        guard let authenticationSession else {
+        guard let session else {
             return false
         }
         let challenges = response.challenges
@@ -331,7 +349,7 @@ extension HTTPConnection {
         if challengeRetries >= 2 || (challengeRetries >= 1 && !digestStale) {
             return false
         }
-        guard let credentials = await authenticationSession.credentials(for: challenges, url: url) else {
+        guard let credentials = await session.credentials(for: challenges, url: url) else {
             return false
         }
         guard let challenge = preferredChallenge(challenges, credentials: credentials) else {
@@ -510,8 +528,10 @@ extension HTTPConnection {
                     streamClosed(on: pooled)
                     break
                 }
+                // Waits for the pump itself. Holding `lifetime` would keep a dropped response open.
+                let pump = lifetime.task
                 Task {
-                    await lifetime.finished()
+                    await pump.value
                     self.streamClosed(on: pooled)
                 }
             }
@@ -589,6 +609,10 @@ extension HTTPConnection {
                 if case .head(let received) = part, !isInformational(received.status.code) {
                     return received
                 }
+            } else if await mailbox.isFinished {
+                // Closed, not timed out. Nobody is left to read the body.
+                try Task.checkCancellation()
+                throw HTTPConnectionError.invalidRequest
             }
             try await writeHTTP1Body(context.body, outbound: outbound, progress: context.onProgress)
             try await outbound.write(.end(nil))
@@ -722,7 +746,7 @@ extension HTTPConnection {
         if collect {
             do {
                 return try await request.executeThenClose { inbound, outbound in
-                    try await Self.writeHTTP3Request(context, outbound: outbound)
+                    try await Self.writeHTTP3Request(context, on: request.channel, outbound: outbound)
                     let response = try await Self.collectHTTP3(
                         inbound: inbound,
                         progress: context.onProgress,
@@ -776,7 +800,7 @@ extension HTTPConnection {
         let progress = context.onProgress
         let completed = ProgressCounter()
         let inflater: ZlibInflater? = inflate
-            ? ZlibInflater(
+            ? try ZlibInflater(
                 format: encoding == "gzip" ? .gzip : .deflate,
                 ratioLimit: configuration.decompression.ratioLimit
             )
@@ -803,14 +827,7 @@ extension HTTPConnection {
                         return data
                     case .end(let trailers):
                         await trailerBox.set(trailers ?? HTTPFields())
-                        if let inflater {
-                            let tail = try inflater.finish()
-                            if !tail.isEmpty {
-                                completed.value += Int64(tail.count)
-                                progress?(HTTPProgress(direction: .download, completed: completed.value, expected: expected))
-                                return tail
-                            }
-                        }
+                        try inflater?.finish()
                         return nil
                     }
                 }
@@ -834,15 +851,13 @@ extension HTTPConnection {
         guard encoding == "gzip" || encoding == "deflate" else {
             return response
         }
-        let inflater = ZlibInflater(
+        let inflater = try ZlibInflater(
             format: encoding == "gzip" ? .gzip : .deflate,
-            ratioLimit: configuration.decompression.ratioLimit
+            ratioLimit: configuration.decompression.ratioLimit,
+            maximumSize: max(configuration.maximumBufferedBodySize, 0)
         )
-        var data = try inflater.push(response.body ?? Data())
-        data.append(try inflater.finish())
-        guard data.count <= max(configuration.maximumBufferedBodySize, 0) else {
-            throw HTTPConnectionError.responseTooLarge
-        }
+        let data = try inflater.push(response.body ?? Data())
+        try inflater.finish()
         var head = response.head
         head.headerFields[.contentEncoding] = nil
         head.headerFields[.contentLength] = String(data.count)
@@ -866,6 +881,10 @@ extension HTTPConnection {
             }
         }
         let response = try await request(method: .get, url: url, headers: headers, body: nil)
+        // An error page is not the resource. 416 is also the answer for a complete file.
+        guard (200..<300).contains(response.head.status.code) else {
+            return response
+        }
         let data = response.body ?? Data()
         let replace: Bool
         if response.head.status.code == 206 {
@@ -942,7 +961,7 @@ func pumpHTTP3(
         do {
             try await box.request.executeThenClose { inbound, outbound in
                 if writesRequest {
-                    try await HTTPConnection.writeHTTP3Request(context, outbound: outbound)
+                    try await HTTPConnection.writeHTTP3Request(context, on: box.request.channel, outbound: outbound)
                 }
                 do {
                     for try await part in inbound {

@@ -21,7 +21,7 @@ final class HTTP1FixtureServer {
 
     var hold: HoldGate { gates.hold }
 
-    static func bind() async throws -> HTTP1FixtureServer {
+    static func bind(address: String = "127.0.0.1") async throws -> HTTP1FixtureServer {
         let accepts = AcceptCounter()
         let gates = FixtureGates()
         let channel = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
@@ -35,7 +35,7 @@ final class HTTP1FixtureServer {
                     try channel.pipeline.syncOperations.addHandler(FixtureHTTPHandler(gates: gates))
                 }
             }
-            .bind(to: try loopbackSocketAddress())
+            .bind(to: try loopbackSocketAddress(address))
             .get()
         return try HTTP1FixtureServer(channel: channel, accepts: accepts, gates: gates)
     }
@@ -131,32 +131,40 @@ final class TLSFixtureServer {
     /// Sends GOAWAY on every open HTTP/2 connection and returns once each client has processed it.
     func sendGoAway() async throws {
         for connection in http2Connections.active {
-            try await connection.eventLoop.flatSubmit { () -> EventLoopFuture<Void> in
-                do {
-                    let observer = try connection.pipeline.syncOperations.handler(type: PingAckObserver.self)
-                    let promise = connection.eventLoop.makePromise(of: Void.self)
-                    observer.register(promise)
-                    connection.write(
-                        HTTP2Frame(
-                            streamID: .rootStream,
-                            payload: .goAway(lastStreamID: .maxID, errorCode: .noError, opaqueData: nil)
-                        ),
-                        promise: nil
-                    )
-                    connection.writeAndFlush(
-                        HTTP2Frame(streamID: .rootStream, payload: .ping(HTTP2PingData(withInteger: 1), ack: false)),
-                        promise: nil
-                    )
-                    return promise.futureResult
-                } catch {
-                    return connection.eventLoop.makeFailedFuture(error)
-                }
-            }.get()
+            // The client's SETTINGS acknowledgement must arrive first. NIOHTTP2 fails a connection
+            // that receives it after sending GOAWAY with no open streams.
+            try await Self.ping(connection)
+            try await Self.ping(
+                connection,
+                after: .goAway(lastStreamID: .maxID, errorCode: .noError, opaqueData: nil)
+            )
         }
+    }
+
+    /// Sends a PING, after another frame if given, and waits for the acknowledgement.
+    private static func ping(_ connection: any Channel, after payload: HTTP2Frame.FramePayload? = nil) async throws {
+        try await connection.eventLoop.flatSubmit { () -> EventLoopFuture<Void> in
+            do {
+                let observer = try connection.pipeline.syncOperations.handler(type: PingAckObserver.self)
+                let promise = connection.eventLoop.makePromise(of: Void.self)
+                observer.register(promise)
+                if let payload {
+                    connection.write(HTTP2Frame(streamID: .rootStream, payload: payload), promise: nil)
+                }
+                connection.writeAndFlush(
+                    HTTP2Frame(streamID: .rootStream, payload: .ping(HTTP2PingData(withInteger: 1), ack: false)),
+                    promise: nil
+                )
+                return promise.futureResult
+            } catch {
+                return connection.eventLoop.makeFailedFuture(error)
+            }
+        }.get()
     }
 
     static func bind(
         _ mode: Mode,
+        address: String = "127.0.0.1",
         requireClientCertificate: Bool = false,
         maxConcurrentStreams: Int? = nil
     ) async throws -> TLSFixtureServer {
@@ -219,7 +227,7 @@ final class TLSFixtureServer {
                     }
                 }
             }
-            .bind(to: try loopbackSocketAddress())
+            .bind(to: try loopbackSocketAddress(address))
             .get()
         return try TLSFixtureServer(channel: channel, accepts: accepts, gates: gates, registry: registry)
     }
@@ -250,6 +258,6 @@ final class TLSFixtureServer {
 }
 
 /// Loopback without `getaddrinfo`. Android sends that call, including numeric addresses, through netd.
-func loopbackSocketAddress() throws -> SocketAddress {
-    try SocketAddress(ipAddress: "127.0.0.1", port: 0)
+func loopbackSocketAddress(_ address: String = "127.0.0.1") throws -> SocketAddress {
+    try SocketAddress(ipAddress: address, port: 0)
 }
