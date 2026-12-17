@@ -12,6 +12,9 @@ import NIOCore
 import NIOHTTP1
 import NIOPosix
 
+/// As in `HTTPConnection`: NIO's, not the one swift-http-types has too.
+typealias HTTPVersion = NIOHTTP1.HTTPVersion
+
 func uncheckedTLSConfiguration() -> HTTPConnection.Configuration {
     var configuration = HTTPConnection.Configuration()
     configuration.tls.certificateVerification = .none

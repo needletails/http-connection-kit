@@ -9,6 +9,9 @@ import Foundation
 import NIOCore
 import NIOHTTP1
 
+/// NIO's type. swift-http-types 1.9.0 added one of the same name.
+typealias HTTPVersion = NIOHTTP1.HTTPVersion
+
 /// The parts of a URL the transport needs. The path includes the query string.
 struct RequestComponents: Sendable {
     var scheme: String
