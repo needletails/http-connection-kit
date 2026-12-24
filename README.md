@@ -89,6 +89,20 @@ With a filter, the client resolves the host itself and fails with `HTTPConnectio
 
 The filter is an application-level guard. For untrusted fetching, also run the client where the network itself can't reach internal addresses.
 
+## Certificate pinning
+
+Set `tls.pinnedCertificates` to trust only certain certificates, for example a device's self-signed certificate whose fingerprint the user has confirmed. A certificate is named by the SHA-256 of its DER bytes (`PinnedCertificates.sha256(ofDER:)`). While pins are set, the system trust store, `trustRoots`, `certificateVerification` and the hostname are not consulted: the server's leaf certificate must be one of the pins, so a certificate every system trusts is refused too.
+
+```swift
+var configuration = HTTPConnection.Configuration()
+configuration.tls.pinnedCertificates = .init(sha256: [digest])
+let client = HTTPConnection(configuration: configuration)
+```
+
+A refused certificate fails the request with `HTTPConnectionError.certificateNotPinned(sha256:)`, carrying the digest of the certificate the server showed, so an app can show it for the user to compare. With an empty set every TLS connection is refused this way, which is how to learn a server's certificate before trusting it.
+
+Pins do not change the transport: Network.framework checks them in its verify block, and NIOSSL (on other platforms, or on Apple platforms when an address filter, client identity or extra trust roots select it) in its verification callback. HTTP/3 is not tried while pinned, and `.require(.http3)` with pins fails validation. Plain `http://` is unaffected.
+
 ## Bodies, forms, and streams
 
 `HTTPBody` is a pull `AsyncSequence` of `Data`. Upload accepts any `Sendable` `AsyncSequence` of `Data`. Download and `MultipartForm.stream()` return `HTTPBody`, so the producer waits until the caller takes the next chunk.

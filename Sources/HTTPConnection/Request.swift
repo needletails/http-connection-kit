@@ -73,10 +73,15 @@ public enum HTTPConnectionError: Error, Equatable, Sendable {
     case authenticationFailed(any Error)
     /// The host resolved to an address `Configuration.addressFilter` refuses, so no connection was opened.
     case addressNotAllowed
+    /// The server showed a certificate that `Configuration.TLS.pinnedCertificates` does not list.
+    /// `sha256` is the SHA-256 of the certificate it showed, in the form the pins use.
+    case certificateNotPinned(sha256: Data)
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
         case (.invalidConfiguration(let lhs), .invalidConfiguration(let rhs)):
+            lhs == rhs
+        case (.certificateNotPinned(let lhs), .certificateNotPinned(let rhs)):
             lhs == rhs
         case (.protocolNegotiationFailed, .protocolNegotiationFailed),
              (.unimplemented, .unimplemented),
