@@ -12,6 +12,7 @@ import NIOHTTP2
 import NIOTLS
 import NIOSSL
 import NIOHTTPCompression
+import Synchronization
 #if canImport(Network)
 import Network
 import Security
@@ -29,15 +30,20 @@ final class NegotiationSlot: @unchecked Sendable {
     private let decompressionLimit: NIOHTTPDecompression.DecompressionLimit?
     /// Filled by the HTTP/2 pipeline when ALPN selects `h2`.
     let http2Peer: HTTP2PeerState
+    /// Whether `h2` is offered. A pinned connection waits for its handshake here even when only
+    /// HTTP/1 is, so a refused certificate is reported before any request is written.
+    let offersHTTP2: Bool
 
     init(
         http1: HTTPVersion,
         decompressionLimit: NIOHTTPDecompression.DecompressionLimit? = nil,
-        http2Peer: HTTP2PeerState
+        http2Peer: HTTP2PeerState,
+        offersHTTP2: Bool = true
     ) {
         self.http1 = http1
         self.decompressionLimit = decompressionLimit
         self.http2Peer = http2Peer
+        self.offersHTTP2 = offersHTTP2
     }
 
     /// Adds the negotiation handler on the channel's event loop and keeps it after ALPN completes.
@@ -107,11 +113,12 @@ extension HTTPConnection {
         negotiateTLSInPipeline: Bool,
         tls: Configuration.TLS,
         negotiation: NegotiationSlot?,
+        pinCheck: PinCheck? = nil,
         decompressionLimit: NIOHTTPDecompression.DecompressionLimit? = nil
     ) -> EventLoopFuture<Void> {
         let prepared: EventLoopFuture<Void>
         if negotiateTLSInPipeline && enableTLS {
-            let protocols = Self.alpnProtocols(offeringHTTP2: negotiation != nil)
+            let protocols = Self.alpnProtocols(offeringHTTP2: negotiation?.offersHTTP2 ?? false)
             prepared = channel.eventLoop.makeCompletedFuture {
                 var configuration = TLSConfiguration.makeClientConfiguration()
                 configuration.minimumTLSVersion = tls.minimumVersion.niossl
@@ -125,11 +132,30 @@ extension HTTPConnection {
                     configuration.certificateChain = identity.certificateChain
                     configuration.privateKey = identity.privateKey
                 }
+                if pinCheck != nil {
+                    // Not `.none`: BoringSSL never calls the check below then.
+                    configuration.certificateVerification = .noHostnameVerification
+                }
                 let context = try NIOSSLContext(configuration: configuration)
-                let handler = try NIOSSLClientHandler(
-                    context: context,
-                    serverHostname: Self.sniServerName(serverHostname)
-                )
+                let handler: NIOSSLClientHandler
+                if let pinCheck {
+                    // Replaces BoringSSL's own chain and hostname checks.
+                    handler = try NIOSSLClientHandler(
+                        context: context,
+                        serverHostname: Self.sniServerName(serverHostname)
+                    ) { certificates, promise in
+                        guard let der = try? certificates.first?.toDERBytes(), pinCheck.accepts(der: der) else {
+                            promise.succeed(.failed)
+                            return
+                        }
+                        promise.succeed(.certificateVerified)
+                    }
+                } else {
+                    handler = try NIOSSLClientHandler(
+                        context: context,
+                        serverHostname: Self.sniServerName(serverHostname)
+                    )
+                }
                 try channel.pipeline.syncOperations.addHandler(handler)
             }
         } else {
@@ -224,7 +250,8 @@ extension HTTPConnection {
     static func nwTLSOptions(
         serverHostname: String,
         offeringHTTP2: Bool,
-        tls: Configuration.TLS
+        tls: Configuration.TLS,
+        pinCheck: PinCheck? = nil
     ) -> NWProtocolTLS.Options {
         let options = NWProtocolTLS.Options()
         let security = options.securityProtocolOptions
@@ -237,6 +264,18 @@ extension HTTPConnection {
             alpn.withCString { name in
                 sec_protocol_options_add_tls_application_protocol(security, name)
             }
+        }
+        if let pinCheck {
+            // The leaf alone decides: no trust evaluation, so a self-signed certificate works.
+            sec_protocol_options_set_verify_block(security, { _, trust, complete in
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard let leaf = (SecTrustCopyCertificateChain(secTrust) as? [SecCertificate])?.first else {
+                    complete(false)
+                    return
+                }
+                complete(pinCheck.accepts(der: SecCertificateCopyData(leaf) as Data))
+            }, DispatchQueue.global())
+            return options
         }
         switch tls.certificateVerification {
         case .fullVerification:
@@ -256,4 +295,34 @@ extension HTTPConnection {
         return options
     }
     #endif
+}
+
+/// Checks a server's leaf certificate against `Configuration.TLS.pinnedCertificates` for one
+/// connection attempt, and keeps the SHA-256 of a refused one so the attempt can report it.
+final class PinCheck: Sendable {
+    let pins: HTTPConnection.Configuration.TLS.PinnedCertificates
+    private let refusedDigest = Mutex<Data?>(nil)
+
+    init(_ pins: HTTPConnection.Configuration.TLS.PinnedCertificates) {
+        self.pins = pins
+    }
+
+    /// Whether the certificate with these DER bytes is pinned. A refused one is remembered.
+    func accepts(der: some DataProtocol) -> Bool {
+        let digest = HTTPConnection.Configuration.TLS.PinnedCertificates.sha256(ofDER: der)
+        if pins.sha256.contains(digest) {
+            return true
+        }
+        refusedDigest.withLock { $0 = digest }
+        return false
+    }
+
+    /// `error`, or the refusal behind it: a refused certificate fails the handshake with a TLS
+    /// error that does not say which certificate it was.
+    func explain(_ error: any Error) -> any Error {
+        guard let digest = refusedDigest.withLock({ $0 }) else {
+            return error
+        }
+        return HTTPConnectionError.certificateNotPinned(sha256: digest)
+    }
 }

@@ -5,6 +5,7 @@
 //  Created by NeedleTails on 10/5/26.
 //
 
+import Crypto
 import Foundation
 import NIOHTTP1
 import NIOQUIC
@@ -142,19 +143,51 @@ extension HTTPConnection {
             /// Client identities use the NIOSSL TCP transport. QUIC client identities are not
             /// currently supported.
             public var clientIdentity: ClientIdentity?
+            /// When set, the server's certificate is trusted only if it is one of these, and
+            /// `certificateVerification`, `trustRoots` and the hostname are not consulted.
+            /// HTTP/3 is not tried while pinned.
+            public var pinnedCertificates: PinnedCertificates?
 
             public init(
                 minimumVersion: Version = .tlsv12,
                 maximumVersion: Version? = nil,
                 certificateVerification: CertificateVerification = .fullVerification,
                 trustRoots: TrustRoots = .systemDefault,
-                clientIdentity: ClientIdentity? = nil
+                clientIdentity: ClientIdentity? = nil,
+                pinnedCertificates: PinnedCertificates? = nil
             ) {
                 self.minimumVersion = minimumVersion
                 self.maximumVersion = maximumVersion
                 self.certificateVerification = certificateVerification
                 self.trustRoots = trustRoots
                 self.clientIdentity = clientIdentity
+                self.pinnedCertificates = pinnedCertificates
+            }
+
+            /// Trust for a server that shows a certificate of its own, such as a device on the
+            /// local network with a self-signed certificate: only a leaf certificate whose
+            /// SHA-256 (of its DER bytes) is listed is accepted.
+            ///
+            /// A refused certificate fails the request with
+            /// `HTTPConnectionError.certificateNotPinned(sha256:)`, which carries the SHA-256 of
+            /// the certificate shown. With an empty set every certificate is refused, which is how
+            /// a first connection learns one before anything is trusted.
+            ///
+            /// Network.framework checks the pin on Apple platforms (NIOSSL where the client
+            /// identity, custom trust roots or an address filter already select it), NIOSSL
+            /// elsewhere.
+            public struct PinnedCertificates: Sendable, Equatable {
+                /// SHA-256 digests of the accepted certificates' DER bytes, 32 bytes each.
+                public var sha256: Set<Data>
+
+                public init(sha256: Set<Data>) {
+                    self.sha256 = sha256
+                }
+
+                /// The SHA-256 of a certificate's DER bytes, as `sha256` holds them.
+                public static func sha256(ofDER der: some DataProtocol) -> Data {
+                    Data(SHA256.hash(data: Data(der)))
+                }
             }
 
             public struct TrustRoots: Sendable {
@@ -306,7 +339,7 @@ extension HTTPConnection.Configuration {
             throw .invalidTLSVersionRange
         }
         if protocols.requiredVersion == .http3,
-           tls.clientIdentity != nil || !tls.trustRoots.usesSystemDefault
+           tls.clientIdentity != nil || !tls.trustRoots.usesSystemDefault || tls.pinnedCertificates != nil
         {
             throw .unsupportedHTTP3TLSConfiguration
         }

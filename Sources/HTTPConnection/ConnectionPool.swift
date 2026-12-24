@@ -231,6 +231,7 @@ extension HTTPConnection {
             && configuration.protocols.requiredVersion == nil
             && configuration.tls.clientIdentity == nil
             && configuration.tls.trustRoots.usesSystemDefault
+            && configuration.tls.pinnedCertificates == nil
             && !quicDeniedOrigins.contains(Origin(components))
     }
 
@@ -530,14 +531,34 @@ extension HTTPConnection {
         http2Peer: HTTP2PeerState,
         cancelTarget: CancelTarget
     ) async throws -> (Channel, HTTPVersion) {
+        let pinCheck = components.enableTLS ? configuration.tls.pinnedCertificates.map(PinCheck.init) : nil
+        do {
+            return try await openTCP(components, http2Peer: http2Peer, cancelTarget: cancelTarget, pinCheck: pinCheck)
+        } catch {
+            throw pinCheck?.explain(error) ?? error
+        }
+    }
+
+    private func openTCP(
+        _ components: RequestComponents,
+        http2Peer: HTTP2PeerState,
+        cancelTarget: CancelTarget,
+        pinCheck: PinCheck?
+    ) async throws -> (Channel, HTTPVersion) {
         let offerHTTP2 = components.enableTLS && version.major >= 2
         let http1 = http1RequestVersion
         let decompressionLimit: NIOHTTPDecompression.DecompressionLimit? =
             configuration.decompression.isEnabled
             ? .ratio(configuration.decompression.ratioLimit)
             : nil
-        let negotiation = offerHTTP2
-            ? NegotiationSlot(http1: http1, decompressionLimit: decompressionLimit, http2Peer: http2Peer)
+        // A pinned connection always waits for its handshake, so a refusal is reported here.
+        let negotiation = offerHTTP2 || pinCheck != nil
+            ? NegotiationSlot(
+                http1: http1,
+                decompressionLimit: decompressionLimit,
+                http2Peer: http2Peer,
+                offersHTTP2: offerHTTP2
+            )
             : nil
         let channelOptions = configuration.channel
         let tls = configuration.tls
@@ -563,6 +584,7 @@ extension HTTPConnection {
                         negotiateTLSInPipeline: true,
                         tls: tls,
                         negotiation: negotiation,
+                        pinCheck: pinCheck,
                         decompressionLimit: decompressionLimit
                     )
                 }
@@ -594,12 +616,18 @@ extension HTTPConnection {
                         negotiateTLSInPipeline: false,
                         tls: tls,
                         negotiation: negotiation,
+                        pinCheck: pinCheck,
                         decompressionLimit: decompressionLimit
                     )
                 }
             if components.enableTLS {
                 bootstrap = bootstrap.tlsOptions(
-                    Self.nwTLSOptions(serverHostname: components.host, offeringHTTP2: offerHTTP2, tls: tls)
+                    Self.nwTLSOptions(
+                        serverHostname: components.host,
+                        offeringHTTP2: offerHTTP2,
+                        tls: tls,
+                        pinCheck: pinCheck
+                    )
                 )
             }
             channel = try await Self.resolveChannel(bootstrap.connect(host: components.host, port: components.port))
